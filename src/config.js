@@ -39,6 +39,14 @@ const ENV_VARS = {
   ovhcloud: 'OVH_AI_ENDPOINTS_ACCESS_TOKEN',
 };
 
+// Local proxy defaults. Override with env vars (FLAP_API_KEY, FLAP_PORT, FLAP_HOST)
+// or with the "proxy" section of the config file.
+const DEFAULT_PROXY_SETTINGS = Object.freeze({
+  apiKey: 'sk-free-llm-api-provider',
+  port: 4000,
+  host: '127.0.0.1',
+});
+
 // Default router settings
 const DEFAULT_ROUTER_SETTINGS = Object.freeze({
   enabled: false,
@@ -73,6 +81,7 @@ function _emptyConfig() {
       theme: 'auto',
     },
     router: { ...DEFAULT_ROUTER_SETTINGS },
+    proxy: {},
   };
 }
 
@@ -129,6 +138,7 @@ function normalizeTelemetrySection(telemetry) {
 function normalizeSettingsSection(settings) {
   const safe = isPlainObject(settings) ? settings : {};
   return {
+    ...safe, // keep settings this version doesn't know about
     hideUnconfiguredModels: typeof safe.hideUnconfiguredModels === 'boolean' ? safe.hideUnconfiguredModels : true,
     theme: ['dark', 'light', 'auto'].includes(safe.theme) ? safe.theme : 'auto',
   };
@@ -145,6 +155,19 @@ function normalizeRouterConfig(router) {
   };
 }
 
+function isValidPort(value) {
+  return Number.isInteger(value) && value > 0 && value <= 65535;
+}
+
+function normalizeProxySection(proxy) {
+  const safe = isPlainObject(proxy) ? proxy : {};
+  const out = {};
+  if (typeof safe.apiKey === 'string' && safe.apiKey.trim()) out.apiKey = safe.apiKey.trim();
+  if (isValidPort(safe.port)) out.port = safe.port;
+  if (typeof safe.host === 'string' && safe.host.trim()) out.host = safe.host.trim();
+  return out;
+}
+
 function normalizeConfigShape(config) {
   const safe = isPlainObject(config) ? config : {};
   return {
@@ -154,6 +177,7 @@ function normalizeConfigShape(config) {
     telemetry: normalizeTelemetrySection(safe.telemetry),
     settings: normalizeSettingsSection(safe.settings),
     router: normalizeRouterConfig(safe.router),
+    proxy: normalizeProxySection(safe.proxy),
   };
 }
 
@@ -235,14 +259,9 @@ function saveConfig(config) {
   const tempPath = `${CONFIG_PATH}.tmp-${process.pid}-${Date.now()}`;
   
   try {
-    const latest = readStoredConfigSnapshot();
-    const merged = {
-      ...latest,
-      ...normalizeConfigShape(config),
-      apiKeys: { ...latest.apiKeys, ...normalizeApiKeysSection(config.apiKeys) },
-    };
-    
-    const json = JSON.stringify(merged, null, 2);
+    // Write exactly what the caller passed. Merging with the stored file here
+    // made it impossible to remove or replace a key.
+    const json = JSON.stringify(normalizeConfigShape(config), null, 2);
     fs.writeFileSync(tempPath, json, { mode: 0o600 });
     fs.renameSync(tempPath, CONFIG_PATH);
     
@@ -340,6 +359,14 @@ function addApiKey(config, providerKey, key) {
   return true;
 }
 
+function setApiKey(config, providerKey, key) {
+  const trimmed = typeof key === 'string' ? key.trim() : '';
+  if (!trimmed) return false;
+  if (!config.apiKeys) config.apiKeys = {};
+  config.apiKeys[providerKey] = trimmed;
+  return true;
+}
+
 function removeApiKey(config, providerKey) {
   if (!config.apiKeys) return false;
   const current = config.apiKeys[providerKey];
@@ -353,6 +380,16 @@ function listApiKeys(config, providerKey) {
   if (Array.isArray(raw)) return raw.filter(k => typeof k === 'string' && k.length > 0);
   if (typeof raw === 'string' && raw.length > 0) return [raw];
   return [];
+}
+
+function getProxySettings(config) {
+  const fromFile = normalizeProxySection(config?.proxy);
+  const envPort = parseInt(process.env.FLAP_PORT, 10);
+  return {
+    apiKey: (process.env.FLAP_API_KEY || '').trim() || fromFile.apiKey || DEFAULT_PROXY_SETTINGS.apiKey,
+    port: isValidPort(envPort) ? envPort : (fromFile.port || DEFAULT_PROXY_SETTINGS.port),
+    host: (process.env.FLAP_HOST || '').trim() || fromFile.host || DEFAULT_PROXY_SETTINGS.host,
+  };
 }
 
 function getEnabledProviders(config) {
@@ -369,6 +406,7 @@ module.exports = {
   CONFIG_PATH,
   CONFIG_DIR,
   DEFAULT_ROUTER_SETTINGS,
+  DEFAULT_PROXY_SETTINGS,
   ENV_VARS,
   loadConfig,
   saveConfig,
@@ -376,8 +414,10 @@ module.exports = {
   getAllApiKeys,
   isProviderEnabled,
   addApiKey,
+  setApiKey,
   removeApiKey,
   listApiKeys,
   getEnabledProviders,
+  getProxySettings,
   normalizeConfigShape,
 };

@@ -24,14 +24,14 @@ Free AI APIs break — rate limits, downtime, capacity issues. Your coding assis
 
 ## What It Does
 
-- **Health-aware routing**: Real-time ping monitoring routes to the healthiest provider instantly — no blind iteration
-- **Auto-failover**: 429/500/timeout → switch provider automatically
-- **Sticky provider**: Once a provider works, it keeps using it until it fails (faster response)
-- **Multi-key support**: Add multiple keys for the same provider, tries them all before failing over
+- **Automatic failover**: 429/500/timeout → switch provider automatically
+- **Sticky provider (per request type)**: once a provider works for `tier-s`, it keeps using it until it fails
+- **Multi-key support**: add several keys for the same provider; each key has its own circuit breaker
 - **238 models** across 25 providers (NVIDIA, Groq, OpenRouter, Cerebras, etc.)
-- **Tier-based routing**: `tier-splus` (elite) → `tier-b` (default), with health scores overriding tiers
-- **Real-time status dashboard**: `--status` shows live provider health, latency, and quota
-- **10s reliability analysis**: `--fiable` finds the most stable provider right now
+- **Model-accurate routing**: `tier-splus` (elite) → `tier-c`, exact catalog ids, and `provider/model` are all honoured
+- **Tool-call safe streaming**: `role`, `tool_calls`, `finish_reason` and `usage` survive streaming
+- **Status dashboard**: `--status` shows provider health, latency and quota (each refresh uses a little free quota)
+- **10s reliability analysis**: `--fiable` finds the most stable provider right now (also uses quota)
 - **OpenAI-compatible**: Works with Cursor, VS Code, Claude Desktop, OpenCode, any client
 - **Self-contained**: Built-in config manager + model catalog + health checker. No separate tools needed.
 - **Zero dependencies**: Pure Node.js. No Python, no Docker required.
@@ -53,6 +53,10 @@ Free AI APIs break — rate limits, downtime, capacity issues. Your coding assis
 | 10 | Scaleway | 10 | 1M free tokens | `SCALEWAY_API_KEY` |
 | 11 | SiliconFlow | 6 | 100/day + $1 credits | `SILICONFLOW_API_KEY` |
 | 12 | + 14 more | | | |
+
+Cloudflare also needs `CLOUDFLARE_ACCOUNT_ID` set: the proxy substitutes it in
+the endpoint URL. Without it, Cloudflare is left out of routing (with a one-time
+warning). Replicate is not OpenAI-compatible and is never used by the proxy.
 
 ## Quick Start
 
@@ -89,6 +93,34 @@ export OPENROUTER_API_KEY="your_key_here"
 - Config file: `~/.free-llm-api-provider.json` (outside project directory)
 - Or via environment variables (env vars override config file)
 
+### Changing the proxy key, host or port
+
+The proxy is **not** a public service: by default it listens on `127.0.0.1:4000`
+and only accepts requests that carry its own key.
+
+The key your clients must send is configurable (this answers
+[issue #1](https://github.com/alexjm19/free-llm-api-provider/issues/1)):
+
+```bash
+# Option A: environment variables (highest priority)
+export FLAP_API_KEY="sk-my-own-key"
+export FLAP_PORT=4000          # default 4000
+export FLAP_HOST=127.0.0.1     # default 127.0.0.1; use 0.0.0.0 to expose it on the LAN
+free-llm-api-provider
+
+# Option B: config file (~/.free-llm-api-provider.json)
+# "proxy": { "apiKey": "sk-my-own-key", "port": 4000, "host": "127.0.0.1" }
+```
+
+Clients can send the key as `Authorization: Bearer <key>` or `x-api-key: <key>`.
+Use the same value in Cursor/VS Code/OpenCode/Claude Desktop.
+
+CORS is limited to `localhost` and `127.0.0.1` origins. Set `FLAP_CORS_ORIGIN`
+to a comma-separated list of allowed origins (or `*`) only if you really need to
+call the proxy from a browser page.
+
+`free-llm-api-provider --help` prints the key, host and port currently in use.
+
 ### 3. Start Proxy
 
 ```bash
@@ -123,11 +155,11 @@ free-llm-api-provider config
 free-llm-api-provider --show
 free-llm-api-provider show
 
-# Real-time provider health dashboard (live updating)
+# Provider health dashboard (refreshes every 60s; makes real requests — uses quota)
 free-llm-api-provider --status
 free-llm-api-provider status
 
-# 10-second reliability analysis (finds best provider right now)
+# 10-second reliability analysis (makes real requests — uses quota)
 free-llm-api-provider --fiable
 free-llm-api-provider fiable
 
@@ -207,44 +239,68 @@ curl http://localhost:4000/v1/chat/completions \
 
 ## How Failover Works
 
-### Health-Aware Routing (New)
+### Model selection
 
-The proxy continuously pings all providers in the background. Each request is routed to the **healthiest provider first** — no blind iteration.
+The `model` field of the request decides which candidates are tried, in order:
+
+| Request `model` | Behaviour |
+|---|---|
+| `tier-splus`, `tier-s`, `tier-aplus`, `tier-a`, `tier-aminus`, `tier-bplus`, `tier-b`, `tier-c` | Models of that tier first, then better tiers, then worse ones |
+| Exact catalog id (e.g. `llama-3.3-70b-versatile`, `qwen/qwen3-32b`) | Only providers that have that exact id; the id is sent unchanged |
+| `provider/model` (e.g. `groq/openai/gpt-oss-120b`) | That provider only |
+| Unknown or empty | Each provider's best models |
+
+Providers are tried in order of their best candidate. A **sticky** provider is
+remembered per request type (per `model` value), so `tier-s` and a concrete id
+have independent stickiness.
+
+### Failover and error classification
 
 ```
-Provider Health Scores (updated every 30s):
-  Groq      → Score: 95, Latency: 198ms ✅
-  Cerebras  → Score: 80, Latency: 299ms
-  OpenRouter→ Score: 45, Latency: 1200ms (slow)
-
-Request → Groq (healthiest) → SUCCESS ✓
+Request → NVIDIA → 429 rate limit     → provider failure, next provider
+        → Groq   → 404 model missing  → next model of Groq (up to 3)
+        → Cerebras → 400 bad request  → next provider (no breaker)
+        → OpenRouter → SUCCESS ✓
 ```
 
-If the healthiest fails, it tries the next in score order. If no health data exists yet, falls back to tier-based ordering.
+- **401/403/408/409/429/5xx/network/timeout** count as a provider failure.
+- **404** means the model does not exist there: try the next model of the same provider.
+- **Other 4xx (400/413/422)** are the client's fault: move to the next provider
+  without opening any circuit breaker. If every provider answers with a client
+  error, the proxy returns that upstream status and body.
+- If everything fails without a client error, the answer is `503` in OpenAI
+  error format: `{"error":{"message","type","details"}}`.
 
-### Traditional Failover (Fallback)
+**Circuit breaker (per key):** after 3 consecutive failures a key is skipped
+for 60 seconds. Keys are tracked independently (`groq#0`, `groq#1`, …), so a
+broken first key does not hide the rest.
 
+**Sticky provider optimization (per request type):**
 ```
-Request → NVIDIA → 429 rate limit
-        → Groq   → 500 error
-        → Cerebras → SUCCESS ✓
-```
-
-**Sticky provider optimization:**
-```
-Request 1: Try providers until one works → OpenRouter ✅
-Request 2+: Use OpenRouter directly (fast!)
-Request N: OpenRouter fails → Try next provider → NVIDIA ✅
+Request 1 (tier-s): try candidates until one works → OpenRouter ✅
+Request 2 (tier-s): OpenRouter directly (fast!)
+Request N (tier-s): OpenRouter fails → next candidate → NVIDIA ✅
 ```
 
 **Multi-key failover:**
 ```
-Groq key 1 → 401 ❌
+Groq key 1 → 401 ❌  (breaker for groq#0)
 Groq key 2 → 429 ❌
-Groq key 3 → 200 ✅  ← Stays here until it fails
+Groq key 3 → 200 ✅  ← stays here until it fails
 ```
 
-Proxy handles retries + provider switching. Your client sees only success or final exhaust error.
+### Streaming
+
+SSE lines are parsed with a stateful reader (lines and UTF-8 characters may be
+split across TCP chunks) and transformed with a stateful chunk rewriter that
+keeps `role`, `tool_calls`, `finish_reason` and `usage`. `<think>` / `<thought>`
+blocks at the start of the answer move to `reasoning_content`.
+
+If a provider dies **mid-stream**, the proxy never switches provider (that
+would mix two answers in one response). It emits one SSE error event, then
+`[DONE]`, and closes. If nothing was sent to the client yet, normal failover
+continues; if every candidate fails, the client gets a JSON error with a real
+HTTP status.
 
 ## Model Tiers
 
@@ -277,9 +333,16 @@ Stored at `~/.free-llm-api-provider.json`:
   "providers": {
     "groq": { "enabled": true },
     "nvidia": { "enabled": true }
+  },
+  "proxy": {
+    "apiKey": "sk-free-llm-api-provider",
+    "host": "127.0.0.1",
+    "port": 4000
   }
 }
 ```
+
+`proxy` is optional: `FLAP_API_KEY`, `FLAP_HOST` and `FLAP_PORT` override it.
 
 **Priority order:**
 1. Environment variables (highest priority)
@@ -292,7 +355,12 @@ Stored at `~/.free-llm-api-provider.json`:
 → Run `free-llm-api-provider --config`
 
 **"Port 4000 in use"**
-→ `free-llm-api-provider --stop` then start again
+→ `free-llm-api-provider --stop` (it only kills the process listening on the
+  configured port, not your IDE's connections), or start with `FLAP_PORT=4001`.
+
+**"401 Invalid API key" from the proxy**
+→ Send the key printed by `free-llm-api-provider --help` (default
+  `sk-free-llm-api-provider`), or the one set with `FLAP_API_KEY` / `proxy.apiKey`.
 
 **"Rate limit errors"**
 → Normal with free APIs. Proxy auto-switches. Add more providers for better coverage.
@@ -304,12 +372,19 @@ Stored at `~/.free-llm-api-provider.json`:
 
 - **CLI + Config**: Pure Node.js, zero runtime dependencies
 - **Model Catalog**: 238 models with tiers, replicated from free-coding-models
-- **Health Checker**: Real-time ping monitoring with quota extraction from rate limit headers (core from free-coding-models)
-- **Proxy**: Node.js HTTP proxy with health-aware routing + sticky provider + failover
-- **Multi-key**: Automatically tries all keys per provider before failover
-- **Circuit breaker**: Temporarily skips failing providers
-- **Status Dashboard**: Live terminal UI showing provider health (`--status`)
-- **Reliability Analysis**: 10s analysis mode to find the most stable provider (`--fiable`)
+- **Proxy**: Node.js HTTP proxy with model/tier routing, per-key circuit breaker, sticky routing and failover
+- **Streaming**: stateful SSE line reader + chunk transformer (`src/stream.js`)
+- **Multi-key**: tries all keys of a provider before failing over; one breaker per key
+- **Status Dashboard**: live terminal UI (`--status`). It pings every configured provider with a tiny real request, so it consumes free quota; it refreshes every 60 s
+- **Reliability Analysis**: 10s analysis mode to find the most stable provider (`--fiable`). Also makes real requests
+- **Health Checker**: the ping/quota logic lives in `src/health-checker.js` and is used on demand by `--status` / `--fiable`. The proxy process does **not** run background pings
+
+## Testing
+
+```bash
+npm test         # node --test test/ (proxy, streaming, config, routing)
+npm run check    # node src/cli.js --test (is a proxy already running?)
+```
 
 ## License
 

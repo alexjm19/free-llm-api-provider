@@ -444,6 +444,88 @@ function parseCtxWindow(ctxStr) {
   return num;
 }
 
+// Tier aliases accepted by the proxy in place of a concrete model id
+const TIER_ALIASES = {
+  'tier-splus': 'S+',
+  'tier-s': 'S',
+  'tier-aplus': 'A+',
+  'tier-a': 'A',
+  'tier-aminus': 'A-',
+  'tier-bplus': 'B+',
+  'tier-b': 'B',
+  'tier-c': 'C',
+};
+
+// Helper: translate a catalog id into the id the provider's API expects.
+// ZAI's catalog uses "zai/glm-5" while the API wants "glm-5".
+function getApiModelId(providerKey, modelId) {
+  if (typeof modelId !== 'string') return modelId;
+  if (providerKey === 'zai') return modelId.replace(/^zai\//, '');
+  return modelId;
+}
+
+// Helper: fill in placeholder segments of a provider URL (Cloudflare account id)
+function resolveProviderUrl(url) {
+  if (typeof url !== 'string') return url;
+  if (!url.includes('{account_id}')) return url;
+  const accountId = (process.env.CLOUDFLARE_ACCOUNT_ID || '').trim();
+  if (!accountId) return url;
+  return url.replace('{account_id}', encodeURIComponent(accountId));
+}
+
+// Helper: tier requested by the client ("tier-s" -> "S"), or null
+function getTierAlias(modelId) {
+  if (typeof modelId !== 'string') return null;
+  return TIER_ALIASES[modelId.trim().toLowerCase()] || null;
+}
+
+function tierSortRank(tier, targetTier) {
+  const idx = TIER_ORDER.indexOf(tier);
+  const target = TIER_ORDER.indexOf(targetTier);
+  if (idx === -1) return 500;
+  if (target === -1) return idx;
+  if (idx === target) return 0;
+  // Better tiers first (closest first), then worse tiers
+  if (idx < target) return 100 + (target - idx);
+  return 300 + (idx - target);
+}
+
+// Helper: order a provider's models for a tier request: that tier first,
+// then better tiers, then worse ones.
+function sortModelsForTier(models, tier) {
+  return models
+    .map((m, i) => ({ m, i, rank: tierSortRank(m[2], tier) }))
+    .sort((a, b) => a.rank - b.rank || a.i - b.i)
+    .map(x => x.m);
+}
+
+// Helper: order a provider's models best-first (S+, S, A+, ...)
+function sortModelsByBest(models) {
+  return models
+    .map((m, i) => ({ m, i, rank: tierSortRank(m[2], TIER_ORDER[0]) }))
+    .sort((a, b) => a.rank - b.rank || a.i - b.i)
+    .map(x => x.m);
+}
+
+// Helper: is this provider usable as an HTTP OpenAI-compatible upstream?
+function getProviderAvailability(providerKey) {
+  const provider = sources[providerKey];
+  if (!provider) return { usable: false, reason: 'unknown provider' };
+  if (!provider.url) return { usable: false, reason: 'no HTTP endpoint' };
+  if (provider.cliOnly) return { usable: false, reason: 'CLI-only provider' };
+  if (providerKey === 'replicate') return { usable: false, reason: 'not OpenAI-compatible' };
+  if (provider.shutdownDate) {
+    const shutdown = Date.parse(provider.shutdownDate);
+    if (Number.isFinite(shutdown) && shutdown <= Date.now()) {
+      return { usable: false, reason: `shut down on ${provider.shutdownDate}` };
+    }
+  }
+  if (providerKey === 'cloudflare' && !(process.env.CLOUDFLARE_ACCOUNT_ID || '').trim()) {
+    return { usable: false, reason: 'CLOUDFLARE_ACCOUNT_ID not set' };
+  }
+  return { usable: true, reason: null };
+}
+
 // Helper: Get model limits (context window, max output)
 function getModelLimits(modelId) {
   const model = MODELS.find(m => m[0] === modelId);
@@ -491,4 +573,11 @@ module.exports = {
   getApiProviders,
   getModelLimits,
   parseCtxWindow,
+  TIER_ALIASES,
+  getApiModelId,
+  resolveProviderUrl,
+  getTierAlias,
+  sortModelsForTier,
+  sortModelsByBest,
+  getProviderAvailability,
 };
