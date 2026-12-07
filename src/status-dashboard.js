@@ -136,11 +136,12 @@ async function startDashboard() {
   await runHealthCheck(config);
   renderDashboard();
   
-  // Auto-refresh every 10 seconds
+  // Auto-refresh every 60 seconds. Each refresh makes a real (tiny) request to
+  // every configured provider, so it consumes free-tier quota.
   const refreshInterval = setInterval(async () => {
     await runHealthCheck(config);
     renderDashboard();
-  }, 10000);
+  }, 60000);
   
   // Key handler
   const rl = readline.createInterface({

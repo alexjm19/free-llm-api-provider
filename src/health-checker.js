@@ -7,7 +7,7 @@
  */
 
 const { getAllApiKeys } = require('./config');
-const { sources, ENV_VAR_NAMES } = require('./models');
+const { sources, ENV_VAR_NAMES, getApiModelId, resolveProviderUrl } = require('./models');
 
 // Constants
 const PING_TIMEOUT = 15000;
@@ -29,15 +29,8 @@ function getHealthState() {
   return state;
 }
 
-function resolveCloudflareUrl(url) {
-  const accountId = (process.env.CLOUDFLARE_ACCOUNT_ID || '').trim();
-  if (!url.includes('{account_id}')) return url;
-  if (!accountId) return url.replace('{account_id}', 'missing-account-id');
-  return url.replace('{account_id}', encodeURIComponent(accountId));
-}
-
 function buildPingRequest(apiKey, modelId, providerKey, url) {
-  const apiModelId = providerKey === 'zai' ? modelId.replace(/^zai\//, '') : modelId;
+  const apiModelId = getApiModelId(providerKey, modelId);
 
   if (providerKey === 'replicate') {
     const replicateHeaders = { 'Content-Type': 'application/json', Prefer: 'wait=4' };
@@ -53,7 +46,7 @@ function buildPingRequest(apiKey, modelId, providerKey, url) {
     const headers = { 'Content-Type': 'application/json' };
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
     return {
-      url: resolveCloudflareUrl(url),
+      url: resolveProviderUrl(url),
       headers,
       body: { model: apiModelId, messages: [{ role: 'user', content: 'hi' }], max_tokens: 1 },
     };
@@ -133,10 +126,10 @@ async function ping(apiKey, modelId, providerKey, url) {
   }
 }
 
-async function pingProvider(providerKey, apiKey, modelId) {
+async function pingProvider(providerKey, apiKey, modelId, keyId = null) {
   const provider = sources[providerKey];
   if (!provider || !provider.url) {
-    return { provider: providerKey, status: 'no_endpoint', latency: -1, code: 'ERR', quotaPercent: null };
+    return { provider: providerKey, keyId, status: 'no_endpoint', latency: -1, code: 'ERR', quotaPercent: null };
   }
 
   const result = await ping(apiKey, modelId, providerKey, provider.url);
@@ -151,6 +144,7 @@ async function pingProvider(providerKey, apiKey, modelId) {
 
   return {
     provider: providerKey,
+    keyId,
     status,
     latency: result.ms,
     code: result.code,
@@ -176,10 +170,11 @@ async function runHealthCheck(config) {
     
     if (!modelId) continue;
     
-    // Check each key
-    for (const key of keys) {
-      checks.push(pingProvider(providerKey, key, modelId).then(r => ({...r, modelId})));
-    }
+    // Check each key (one health slot per provider key, not per provider)
+    keys.forEach((key, keyIndex) => {
+      const keyId = `${providerKey}#${keyIndex}`;
+      checks.push(pingProvider(providerKey, key, modelId, keyId).then(r => ({...r, modelId})));
+    });
   }
   
   const results = await Promise.all(checks);
@@ -204,10 +199,10 @@ async function runHealthCheck(config) {
     
     // Update per-key stats
     for (const result of providerResults) {
-      let keyState = existing.keys.find(k => k.apiKey === result.provider + '_key');
+      let keyState = existing.keys.find(k => k.apiKey === result.keyId);
       if (!keyState) {
         keyState = {
-          apiKey: result.provider + '_key',
+          apiKey: result.keyId,
           latency: -1,
           status: 'unknown',
           lastCheck: 0,
@@ -221,7 +216,9 @@ async function runHealthCheck(config) {
         existing.keys.push(keyState);
       }
       
-      const isHealthy = result.status === 'up' || result.status === 'auth_error';
+      // Only a successful ping counts as healthy. A 401 (auth_error) means the
+      // key is invalid and must drag the score down, not up.
+      const isHealthy = result.status === 'up';
       
       if (isHealthy) {
         keyState.successes++;
@@ -268,6 +265,8 @@ async function runHealthCheck(config) {
       
       keyState.score = Math.round(successRate * 50 + latencyScore * 0.25 + quotaScore * 0.15 + 10);
       keyState.score = Math.min(100, Math.max(0, keyState.score));
+      // An invalid key (401) must never look healthy, no matter how fast it answers.
+      if (result.status === 'auth_error') keyState.score = 0;
     }
     
     // Calculate overall provider score (best key)

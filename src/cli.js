@@ -8,15 +8,14 @@
  * Replicates free-coding-models core functionality internally.
  */
 
-const { spawn, execSync } = require('child_process');
+const { spawn, execSync, execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
-const readline = require('readline');
 const os = require('os');
 
 // Our internal modules
-const { loadConfig, saveConfig, getApiKey, isProviderEnabled, addApiKey, getEnabledProviders } = require('./config');
+const { loadConfig, saveConfig, getApiKey, isProviderEnabled, addApiKey, setApiKey, getEnabledProviders, getProxySettings } = require('./config');
 const { sources, MODELS, ENV_VAR_NAMES, TIER_ORDER, getModelsByTier, getModelsByProvider, getApiProviders } = require('./models');
 const { startProxyServer, PROXY_PORT } = require('./proxy');
 const { startDashboard } = require('./status-dashboard');
@@ -26,27 +25,39 @@ const { runHealthCheck, getHealthyProviders } = require('./health-checker');
 // CONSTANTS
 // ============================================================================
 const APP_NAME = 'free-llm-api-provider';
-const DEFAULT_KEY = 'sk-free-llm-api-provider';
+
+function proxySettings() {
+  return getProxySettings(loadConfig());
+}
+
+function proxyHostForClients(host) {
+  return ['0.0.0.0', '::', '[::]'].includes(host) ? '127.0.0.1' : host;
+}
+
+function proxyBaseUrl() {
+  const settings = proxySettings();
+  return `http://${proxyHostForClients(settings.host)}:${settings.port}`;
+}
 
 // ============================================================================
 // INTERACTIVE CONFIG WIZARD
 // ============================================================================
 
-const rl = readline.createInterface({
-  input: process.stdin,
-  output: process.stdout
-});
-
-function question(prompt) {
-  return new Promise(resolve => {
-    rl.question(prompt, answer => resolve(answer.trim()));
-  });
-}
-
 /**
  * Interactive setup wizard - configure API keys for providers
  */
 async function configWizard() {
+  // readline is only needed here: creating it at module load kept stdin open
+  // (and broke piping) even when the proxy was started.
+  const readline = require('readline');
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout,
+  });
+  const question = prompt => new Promise(resolve => {
+    rl.question(prompt, answer => resolve(answer.trim()));
+  });
+
   console.log(`
 ╔══════════════════════════════════════════════════════════════╗
 ║     ${APP_NAME} - Configuration Wizard                      ║
@@ -94,12 +105,19 @@ Press Ctrl+C at any time to exit.
     if (existingKey) {
       const masked = existingKey.substring(0, 4) + '...' + existingKey.substring(existingKey.length - 4);
       console.log(`Current:  ${masked}`);
-      const change = await question('Update key? (y/N/skip): ');
-      if (change.toLowerCase() === 'y') {
-        const newKey = await question(`Enter ${provider.name} API key: `);
+      const change = await question('Update key? (y = replace, a = add another, N = skip): ');
+      const action = change.toLowerCase();
+      if (action === 'y') {
+        const newKey = await question(`Enter new ${provider.name} API key (replaces the current one): `);
+        if (newKey) {
+          setApiKey(config, providerKey, newKey);
+          console.log('✅ Key replaced');
+        }
+      } else if (action === 'a') {
+        const newKey = await question(`Enter another ${provider.name} API key (keeps the current one): `);
         if (newKey) {
           addApiKey(config, providerKey, newKey);
-          console.log('✅ Key updated');
+          console.log('✅ Key added');
         }
       }
     } else {
@@ -320,7 +338,7 @@ function generateLitellmConfig() {
   
   return {
     general_settings: {
-      master_key: DEFAULT_KEY,
+      master_key: proxySettings().apiKey,
       disable_spend_logs: true,
     },
     litellm_settings: {
@@ -376,9 +394,8 @@ function writeLitellmConfig() {
 // ============================================================================
 
 let proxyServer = null;
-let proxyProcess = null;
 
-function isPortInUse(port) {
+function isPortInUse(port, host) {
   const net = require('net');
   return new Promise(resolve => {
     const server = net.createServer();
@@ -387,36 +404,40 @@ function isPortInUse(port) {
       server.close();
       resolve(false);
     });
-    server.listen(port);
+    server.listen(port, host);
   });
 }
 
 async function startProxy() {
   console.log('🚀 Starting free-llm-api-provider proxy...');
-  
+
+  const settings = proxySettings();
   const config = loadConfig();
   const enabled = getEnabledProviders(config);
-  
+
   if (enabled.length === 0) {
     console.log('❌ No providers configured.');
     console.log('   Run: free-llm-api-provider --config');
     return false;
   }
-  
-  if (await isPortInUse(PROXY_PORT)) {
-    console.log(`⚠️  Port ${PROXY_PORT} already in use.`);
+
+  if (await isPortInUse(settings.port, settings.host)) {
+    console.log(`⚠️  Port ${settings.port} is already in use on ${settings.host}.`);
+    console.log('   Stop it with `free-llm-api-provider --stop`, or choose another port with FLAP_PORT=<port>.');
     return false;
   }
-  
+
   console.log(`📡 ${enabled.length} provider(s) configured:`);
   for (const key of enabled) {
     console.log(`   • ${sources[key]?.name || key}`);
   }
-  
+
   // Start Node.js proxy server
   try {
-    proxyServer = startProxyServer(PROXY_PORT);
-    console.log('✅ Proxy started on http://localhost:4000');
+    proxyServer = startProxyServer(settings.port, settings.host);
+    console.log(`✅ Proxy started on ${proxyBaseUrl()}`);
+    console.log(`🔑 API key: ${settings.apiKey}`);
+    console.log('   Change them with FLAP_API_KEY / FLAP_PORT / FLAP_HOST or the "proxy" config section.');
     return true;
   } catch (err) {
     console.error('❌ Failed to start proxy:', err.message);
@@ -424,34 +445,86 @@ async function startProxy() {
   }
 }
 
+/**
+ * Find the PIDs LISTENING on a TCP port. Deliberately ignores established
+ * connections to that port (the IDE clients) so `stop` never kills them.
+ */
+function findListeningPids(port) {
+  if (process.platform === 'win32') {
+    let out = '';
+    try {
+      out = execSync('netstat -ano -p tcp', { encoding: 'utf8' });
+    } catch {
+      return [];
+    }
+    const portOf = address => {
+      const idx = address.lastIndexOf(':');
+      return idx === -1 ? NaN : parseInt(address.slice(idx + 1), 10);
+    };
+    const pids = new Set();
+    for (const line of out.split(/\r?\n/)) {
+      const parts = line.trim().split(/\s+/);
+      if (parts.length < 5 || !/^TCP/i.test(parts[0])) continue;
+      if (portOf(parts[1]) !== port) continue;
+      const state = (parts[3] || '').toUpperCase();
+      const isListener = state.includes('LISTEN') || state.includes('ESCUCH') || portOf(parts[2]) === 0;
+      if (!isListener) continue;
+      if (/^\d+$/.test(parts[4])) pids.add(parts[4]);
+    }
+    return [...pids];
+  }
+
+  try {
+    const out = execSync(`lsof -tiTCP:${port} -sTCP:LISTEN`, { encoding: 'utf8' });
+    return out.split(/\s+/).filter(pid => /^\d+$/.test(pid));
+  } catch {
+    return [];
+  }
+}
+
 async function stopProxy() {
   console.log('🛑 Stopping free-llm-api-provider proxy...');
-  
+
   if (proxyServer) {
     proxyServer.close(() => {
       console.log('✅ Proxy stopped');
     });
     proxyServer = null;
   } else {
-    // Try to kill any process on the port
-    try {
-      if (process.platform === 'win32') {
-        execSync(`FOR /F "tokens=5" %a IN ('netstat -ano ^| findstr :${PROXY_PORT}') DO taskkill /F /PID %a`, { stdio: 'ignore' });
-      } else {
-        execSync(`lsof -ti:${PROXY_PORT} | xargs kill -9 2>/dev/null || true`, { stdio: 'ignore' });
-      }
-      console.log('✅ Proxy stopped');
-    } catch {
-      console.log('ℹ️  No proxy running');
+    // Kill only the process LISTENING on the configured port, never the clients
+    // connected to it (the IDE holding a connection to the proxy).
+    const port = proxySettings().port;
+    const pids = findListeningPids(port);
+    if (pids.length === 0) {
+      console.log(`ℹ️  No proxy listening on port ${port}`);
+      return false;
     }
+    let killed = 0;
+    for (const pid of pids) {
+      try {
+        if (process.platform === 'win32') {
+          execFileSync('taskkill', ['/F', '/PID', pid], { stdio: 'ignore' });
+        } else {
+          process.kill(parseInt(pid, 10), 'SIGKILL');
+        }
+        killed++;
+      } catch {
+        // Process may have exited between the scan and the kill
+      }
+    }
+    if (killed === 0) {
+      console.log(`⚠️  Could not stop the process listening on port ${port}`);
+      return false;
+    }
+    console.log('✅ Proxy stopped');
   }
-  
+
   return true;
 }
 
 function checkHealth() {
   return new Promise(resolve => {
-    const req = http.get(`http://localhost:${PROXY_PORT}/health`, { agent: false }, res => {
+    const req = http.get(`${proxyBaseUrl()}/health`, { agent: false }, res => {
       let data = '';
       res.on('data', chunk => data += chunk);
       res.on('end', () => {
@@ -548,48 +621,59 @@ async function runFiableMode() {
 
 function findOpencodeConfig() {
   const homedir = os.homedir();
+  const configDir = path.join(homedir, '.config', 'opencode');
   const candidates = [
+    path.join(configDir, 'opencode.json'),
+    path.join(configDir, 'opencode.jsonc'),
     path.join(homedir, '.opencode', 'config.json'),
-    path.join(homedir, 'AppData', 'Roaming', 'opencode', 'config.json'),
-    path.join(homedir, '.config', 'opencode', 'config.json'),
-    path.join(homedir, 'opencode.json'),
+    path.join(homedir, '.opencode', 'config.jsonc'),
   ];
-  
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
-      return candidate;
-    }
+  if (process.platform === 'win32' && process.env.APPDATA) {
+    candidates.push(
+      path.join(process.env.APPDATA, 'opencode', 'opencode.json'),
+      path.join(process.env.APPDATA, 'opencode', 'opencode.jsonc'),
+      path.join(process.env.APPDATA, 'opencode', 'config.json'),
+    );
   }
-  
-  // Default to create in ~/.opencode/config.json
-  return candidates[0];
+  candidates.push(path.join(homedir, 'opencode.json'), path.join(homedir, 'opencode.jsonc'));
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+
+  // Default target when nothing exists yet
+  return path.join(configDir, 'opencode.json');
 }
 
 async function addOpencodeConfig() {
   console.log('🔧 Configuring OpenCode integration...\n');
-  
+
   const configPath = findOpencodeConfig();
   const configDir = path.dirname(configPath);
-  
-  // Ensure directory exists
-  if (!fs.existsSync(configDir)) {
-    fs.mkdirSync(configDir, { recursive: true });
-  }
-  
-  // Read existing config or create new
+
+  // Read existing config first. OpenCode accepts JSONC (comments), which
+  // JSON.parse rejects; never overwrite a file we could not read.
   let opencodeConfig = {};
   if (fs.existsSync(configPath)) {
+    const content = fs.readFileSync(configPath, 'utf8');
     try {
-      const content = fs.readFileSync(configPath, 'utf8');
-      opencodeConfig = JSON.parse(content);
+      opencodeConfig = content.trim() ? JSON.parse(content) : {};
       console.log(`📄 Found existing config: ${configPath}`);
     } catch (err) {
-      console.log(`⚠️  Could not parse existing config, creating fresh one`);
-      opencodeConfig = {};
+      console.error(`❌ Could not parse ${configPath} as JSON: ${err.message}`);
+      console.error('   It may contain comments (JSONC) or another syntax error.');
+      console.error('   Nothing was written. Fix or move that file, then run this command again.');
+      return false;
     }
   } else {
     console.log(`📄 Creating new config: ${configPath}`);
   }
+
+  if (!fs.existsSync(configDir)) {
+    fs.mkdirSync(configDir, { recursive: true });
+  }
+
+  const settings = proxySettings();
   
   // Ensure $schema exists
   if (!opencodeConfig.$schema) {
@@ -606,8 +690,8 @@ async function addOpencodeConfig() {
     npm: "@ai-sdk/openai-compatible",
     name: "free-llm-api-provider",
     options: {
-      baseURL: "http://localhost:4000/v1",
-      apiKey: "sk-free-llm-api-provider"
+      baseURL: `${proxyBaseUrl()}/v1`,
+      apiKey: settings.apiKey
     },
     models: {
       "tier-splus": {
@@ -658,6 +742,7 @@ async function addOpencodeConfig() {
   console.log('  4. Choose your tier (e.g., tier-b)');
   console.log('');
   console.log('Note: Existing providers in config are preserved.');
+  return true;
 }
 
 // ============================================================================
@@ -706,11 +791,19 @@ Shortcuts (flap alias):
   flap restart                       Same as free-llm-api-provider restart
 
 Environment Variables:
-  You can also set API keys via environment variables:
-  NVIDIA_API_KEY, GROQ_API_KEY, OPENROUTER_API_KEY, etc.
+  Provider keys: NVIDIA_API_KEY, GROQ_API_KEY, OPENROUTER_API_KEY, etc.
+  Proxy:         FLAP_API_KEY (client key), FLAP_PORT, FLAP_HOST, FLAP_CORS_ORIGIN,
+                 FLAP_TIMEOUT_MS (default 60000)
+  Cloudflare:    CLOUDFLARE_ACCOUNT_ID (required to route to Cloudflare)
 
-API Key: ${DEFAULT_KEY}
-Port: ${PROXY_PORT}
+Current settings:
+  API key: ${proxySettings().apiKey}
+  Host:    ${proxySettings().host}
+  Port:    ${proxySettings().port}
+  URL:     ${proxyBaseUrl()}/v1
+
+Change them with the environment variables above or the "proxy" section of
+~/.free-llm-api-provider.json: { "proxy": { "apiKey": "...", "port": 4000, "host": "127.0.0.1" } }
 `);
     process.exit(0);
   }
@@ -796,8 +889,8 @@ Port: ${PROXY_PORT}
   
   // --opencode-config / opencode-config
   if (args.includes('--opencode-config') || firstArg === 'opencode-config') {
-    await addOpencodeConfig();
-    process.exit(0);
+    const ok = await addOpencodeConfig();
+    process.exit(ok ? 0 : 1);
   }
   
   // Default: start proxy (no args or "start")
@@ -821,11 +914,12 @@ Or set environment variables:
     
     const health = await checkHealth();
     if (health) {
-      console.log(`✅ ${APP_NAME} is already running on port ${PROXY_PORT}`);
+      const settings = proxySettings();
+      console.log(`✅ ${APP_NAME} is already running on port ${settings.port}`);
       console.log(`   Health: ${health.healthy_endpoints?.length || 0} endpoints`);
       console.log();
-      console.log('🔑 API Key:', DEFAULT_KEY);
-      console.log('🌐 Endpoint: http://localhost:4000/v1');
+      console.log(`🔑 API Key: ${settings.apiKey}`);
+      console.log(`🌐 Endpoint: ${proxyBaseUrl()}/v1`);
       process.exit(0);
     } else {
       await startProxy();

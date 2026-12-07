@@ -12,8 +12,8 @@ scripts/
 setup.py
 requirements.txt
 
-# Tests (excluded - development only)
-test/
+# Tests
+# test/ is tracked (node --test test/)
 test_logs/
 
 # Logs
@@ -35,7 +35,6 @@ docker-compose.yml
 litellm_proxy.yaml
 
 # Config files (keys stored in home directory, not here)
-*.json
 config.json
 .free-llm-api-provider*
 
